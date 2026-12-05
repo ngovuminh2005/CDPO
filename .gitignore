@@ -1,0 +1,24 @@
+# local environment, data, secrets
+env/
+dataset/
+experiments/
+__pycache__/
+*.pyc
+hf_token.txt
+*.pdf
+
+# tuning workspace: keep only the helpers and the results.json of every run
+method/tune/*
+!method/tune/aggregate.py
+!method/tune/run_job.py
+!method/tune/runs/
+method/tune/runs/*/*
+!method/tune/runs/*/results.json
+
+# orchestrator runtime files
+orch/state.json
+orch/*.tmp
+orch/*.log
+orch/*.out
+orch/gpu.lock
+orch/STOP
