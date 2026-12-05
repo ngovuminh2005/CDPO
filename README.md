@@ -12,12 +12,44 @@ L = BCE(u_g − λ, 1 − δ)  +  γ · BCE(u_n, q_n),     q_n = σ(−(1 − ρ
 
 ## Cài đặt
 
+**1. Môi trường** (Python 3.11, CUDA 12.1). Env phải nằm ở `./env`, vì orchestrator gọi `env/bin/python`.
+
 ```bash
-pip install -r requirements.txt          # hoặc dùng sẵn env/ (conda prefix)
-echo "<HF token>" > hf_token.txt          # đã gitignore; cần cho Llama-3.1 / Mistral
+conda create -y -p ./env python=3.11
+conda activate ./env
+pip install -r requirements.txt \
+    --extra-index-url https://download.pytorch.org/whl/cu121 \
+    --find-links https://flashinfer.ai/whl/cu121/torch2.4/flashinfer/
 ```
 
-Dữ liệu đặt ở `dataset/folds/seed45` và `dataset/priors[_aligned]/<model>/<culture>_cu`. Nếu thiếu prior, orchestrator tự sinh.
+**2. HF token.** Bắt buộc cho Llama-3.1 và Mistral. File này đã được gitignore. Không dùng `HF_HUB_OFFLINE=1`, vì tokenizer của transformers 4.57 sẽ lỗi.
+
+```bash
+echo "<HF token>" > hf_token.txt
+```
+
+**3. Dữ liệu.** Dùng CAMeLLIA (ngữ cảnh và thực thể) và CAMeL (thực thể bổ sung):
+
+```bash
+git clone --depth 1 https://github.com/tareknaous/camellia.git /tmp/camellia
+git clone --depth 1 https://github.com/tareknaous/camel.git /tmp/camel
+mkdir -p dataset/camellia/raw dataset/camel
+cp -r /tmp/camellia/contexts /tmp/camellia/entities dataset/camellia/raw/
+cp -r /tmp/camel/prompts /tmp/camel/entities dataset/camel/
+# upstream đặt tên file Pakistan là "-pakistan.xlsx", code đọc "-pakistani.xlsx"
+ln -s grounded-contexts-causal-lms-pakistan.xlsx \
+    dataset/camellia/raw/contexts/camellia-grounded/causal-lms/grounded-contexts-causal-lms-pakistani.xlsx
+python generate_folds.py --lang cu --seed 45                    # -> dataset/folds/seed45
+```
+
+**4. Prior PMI.** Orchestrator tự sinh prior còn thiếu trước mỗi job. Muốn sinh trước thì chạy:
+
+```bash
+export HF_TOKEN=$(tr -d '[:space:]' < hf_token.txt)
+python generate_priors.py --model llama3_8b --lang cu --device cuda:0          # Llama / Qwen: dataset/priors
+python generate_priors.py --model mistral_7b --lang cu --device cuda:0 \
+    --aligned --output_root ./dataset/priors_aligned                           # Mistral: giao thức aligned
+```
 
 ## Chạy
 
