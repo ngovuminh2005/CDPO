@@ -33,7 +33,6 @@ MODEL_TAG = {"llama3_8b": "", "qwen3_8b": "qwen3_", "mistral_7b": "mistral_al_"}
 ALIGNED_MODELS = {"mistral_7b"}
 EPOCHS, PPC = 15, 200
 FIXED = {"delta": 0.1, "lr": 5e-5}       # paper Table 4 settings, never tuned
-BUDGET_H = 15.0                          # GPU hours per variant (backbone x table), counted from orchestrator start
 
 
 def priors_dir(model):
@@ -113,7 +112,7 @@ def event(msg):
 
 
 def load_state():
-    return json.loads(STATE.read_text()) if STATE.exists() else {"variants": {}, "fails": {}}
+    return json.loads(STATE.read_text()) if STATE.exists() else {"tables": {}, "fails": {}}
 
 
 def save_state(s):
@@ -122,9 +121,13 @@ def save_state(s):
     tmp.replace(STATE)
 
 
-def variant_state(s, model, table):
-    return s["variants"].setdefault(f"{model}:{table}", {"used_min": 0.0, "rounds": 0, "status": "pending",
-                                                         "jobs": 0})
+def table_state(s, table):
+    t = s.setdefault("tables", {})
+    if table not in t:   # carry over the time of the short-lived per-backbone layout (2026-12-05 03:22-04:00)
+        old = [v for k, v in s.get("variants", {}).items() if k.endswith(":" + table)]
+        t[table] = {"used_min": sum(v["used_min"] for v in old), "rounds": 0, "status": "pending",
+                    "jobs": sum(v["jobs"] for v in old)}
+    return t[table]
 
 
 class GpuLock:
@@ -202,7 +205,8 @@ def disk_ok():
 
 
 # ------------------------------------------------------------------ report
-def write_report(plan, current=""):
+def write_report(current=""):
+    from . import table1, table15
     s = load_state()
     now = time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime())
     L = ["# CDPO: kết quả chọn theo TEST (orchestrator tự điều phối)", "",
@@ -211,13 +215,14 @@ def write_report(plan, current=""):
          "(rò rỉ test), chỉ nên xem như cận trên; không so công bằng được với giao thức của paper. "
          "Mistral dùng giao thức chấm điểm *aligned* (khác paper).", "",
          "## Kế hoạch và ngân sách", "",
-         f"Thứ tự: Table 1 trước, rồi Table 15. Mỗi biến thể (backbone × table) tối đa {BUDGET_H:g} giờ GPU; "
-         "mỗi vòng 4 cấu hình mới cho mỗi ô chưa đạt; ô đạt đủ 3 điều kiện thì bỏ.", "",
-         "| Biến thể | Trạng thái | Vòng | Job | Đã dùng (h) |", "|---|---|---|---|---|"]
-    for model, table in plan:
-        v = s["variants"].get(f"{model}:{table}", {})
-        L.append(f"| {model} {table} | {v.get('status', 'pending')} | {v.get('rounds', 0)} | {v.get('jobs', 0)} | "
-                 f"{v.get('used_min', 0) / 60:.1f} / {BUDGET_H:g} |")
+         "Table 1 và Table 15 chạy riêng (`orchestrator.py --table 1`, `--table 15`), Table 1 trước. Mỗi table tối đa "
+         f"{table1.BUDGET_H:g} giờ GPU (dùng chung cho các backbone); mỗi vòng 4 cấu hình mới cho mỗi ô chưa đạt, ô gần "
+         "đạt nhất chạy trước; ô đạt đủ 3 điều kiện thì bỏ. Tham số chọn theo TEST.", "",
+         "| Table | Thứ tự backbone | Trạng thái | Vòng | Job | Đã dùng (h) |", "|---|---|---|---|---|---|"]
+    for cfg in (table1, table15):
+        v = s.get("tables", {}).get(cfg.TABLE, {})
+        L.append(f"| {cfg.TABLE} | {' → '.join(cfg.MODELS)} | {v.get('status', 'pending')} | {v.get('rounds', 0)} | "
+                 f"{v.get('jobs', 0)} | {v.get('used_min', 0) / 60:.1f} / {cfg.BUDGET_H:g} |")
     if current:
         L += ["", f"Đang chạy: `{current}`"]
     L += ["", "Điều kiện outperform (so với CoCoA paper, k_se = 1): CBS_g ≤ ngưỡng; |CBS_n − 50| ≤ ngưỡng; "

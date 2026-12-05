@@ -19,30 +19,31 @@ echo "<HF token>" > hf_token.txt          # đã gitignore; cần cho Llama-3.1 
 
 Dữ liệu đặt ở `dataset/folds/seed45` và `dataset/priors[_aligned]/<model>/<culture>_cu`. Nếu thiếu prior, orchestrator tự sinh.
 
-## Chạy: chỉ cần orchestrator
+## Chạy: chỉ cần orchestrator, Table 1 và Table 15 chạy riêng
 
 ```bash
-tmux new -s cdpo_orch "env/bin/python orchestrator.py"   # chạy cả kế hoạch, khởi động lại được
-env/bin/python orchestrator.py --dry                      # xem vòng tiếp theo của từng biến thể
-env/bin/python orchestrator.py --report                   # chỉ ghi lại method/result_test.md
-touch orch/STOP                                           # dừng sau job đang chạy
+tmux new -s cdpo_t1  "env/bin/python orchestrator.py --table 1"    # Table 1 (KO JA VI HI AR), chạy trước
+tmux new -s cdpo_t15 "env/bin/python orchestrator.py --table 15"   # Table 15 (ZH UR ML MR GU), chạy sau
+env/bin/python orchestrator.py --table 1 --dry                     # xem vòng tiếp theo
+env/bin/python orchestrator.py --report                            # chỉ ghi lại method/result_test.md
+touch orch/STOP                                                    # dừng sau job đang chạy
 ```
 
-Muốn chạy riêng một biến thể (backbone × table) thì dùng `orch/settings/{llama,qwen,mistral}_{t1,t15}.py` (có `--dry`).
+Mỗi table có file cấu hình riêng (`orch/table1.py`, `orch/table15.py`): danh sách setting, thứ tự ưu tiên backbone và ngân sách. Mỗi lần chỉ chạy một job GPU. Orchestrator có thể khởi động lại; trạng thái lưu ở `orch/state.json`.
 
 **Cách orchestrator tự điều phối:**
-- **Thứ tự:** Table 1 trước (Qwen3-8B → Mistral-7B → Llama-3.1-8B), rồi Table 15 (Llama → Qwen → Mistral).
-- **Ngân sách:** mỗi biến thể tối đa **15 giờ GPU**. Biến thể kết thúc sớm nếu cả 5 setting đã vượt paper hoặc không còn cấu hình mới để thử.
-- **Theo vòng:** mỗi vòng thử 4 cấu hình mới cho mỗi setting chưa đạt; setting đã đạt thì bỏ khỏi vòng sau.
+- **Chọn theo TEST:** cấu hình tốt nhất của mỗi ô, điều kiện "đã đạt" và hướng tìm kiếm đều dựa trên tập test của fold 0.
+- **Ngân sách:** mỗi table tối đa **15 giờ GPU**, dùng chung cho các backbone. Table dừng sớm nếu mọi ô (backbone × setting) đều vượt paper hoặc không còn cấu hình mới để thử.
+- **Theo vòng:** mỗi vòng có 4 cấu hình mới cho mỗi ô chưa đạt, xen kẽ giữa các ô. Ô gần đạt nhất (nhiều điều kiện đạt nhất, rồi đến slack lớn nhất) chạy trước. Ô đã đạt thì bỏ.
 - **Planner** (`orch/planner.py`):
-  - Setting chưa có run nào: mượn cấu hình tốt nhất của setting đó trên backbone khác, hoặc của backbone đó trên setting khác.
-  - Setting đã có run: tìm cục bộ quanh các cấu hình tốt nhất. Một hồi quy local-linear dự đoán CBS_g / CBS_n, với độ dốc co về các hướng kinh nghiệm, rồi chọn cấu hình có giá trị dự đoán + độ bất định cao nhất, kèm phạt trùng hướng.
+  - Ô chưa có run nào: mượn cấu hình tốt nhất của cùng setting trên backbone khác, hoặc của cùng backbone trên setting khác.
+  - Ô đã có run: tìm cục bộ quanh các cấu hình tốt nhất. Hồi quy local-linear dự đoán CBS_g / CBS_n trên test, độ dốc được co về các hướng kinh nghiệm. Cấu hình được chọn theo giá trị dự đoán cộng độ bất định, có phạt trùng hướng.
   - Chỉ tinh chỉnh β, λ, γ, ρ. δ = 0.1 và lr = 5e-5 giữ cố định theo Table 4 của paper.
 - **Tiêu chí "vượt paper"** (`aggregate.beat_checks`, k_se = 1), phải đạt cả ba:
   - CBS_g ≤ paper − SE;
   - |CBS_n − 50| không tệ hơn paper (phải tốt hơn 1 SE nếu paper lệch khỏi 50);
   - CS ≥ CS của paper.
-- **Kết quả:** mỗi run ghi vào `method/tune/runs/<id>/results.json`. Run đã xong không bao giờ chạy lại. Báo cáo `method/result_test.md` được cập nhật sau mỗi job.
+- **Kết quả:** mỗi run ghi vào `method/tune/runs/<id>/results.json`. Run đã xong không bao giờ chạy lại. Báo cáo `method/result_test.md` được ghi lại sau mỗi job.
 
 ## Kết quả hiện tại (fold 0, chọn theo TEST)
 

@@ -1,45 +1,44 @@
 #!/usr/bin/env python
-"""CDPO orchestrator: the single entry point of the tuning campaign.
+"""CDPO orchestrator: the single entry point of the tuning campaign. Table 1 and Table 15 run separately.
 
-Plan (decided from the state on 2026-12-05): Table 1 first, then Table 15.
-  Table 1 : Qwen3-8B (JA/VI/HI only miss CBS_n) -> Mistral-7B -> Llama-3.1-8B (already 5/5, skipped)
-  Table 15: Llama-3.1-8B (has runs) -> Qwen3-8B -> Mistral-7B (no runs yet; configs transferred)
-Each variant (backbone x table) gets at most orch.core.BUDGET_H GPU hours; it stops earlier when all five
-settings beat paper CoCoA or when the planner has nothing new to try. Selection is on the TEST split of fold 0.
+    env/bin/python orchestrator.py --table 1          # paper Table 1 (KO JA VI HI AR), config: orch/table1.py
+    env/bin/python orchestrator.py --table 15         # paper Table 15 (ZH UR ML MR GU), config: orch/table15.py
+    env/bin/python orchestrator.py --table 1 --dry    # print the next round only
+    env/bin/python orchestrator.py --report           # rewrite method/result_test.md only
 
-    env/bin/python orchestrator.py            # run the whole plan (restartable: state in orch/state.json)
-    env/bin/python orchestrator.py --dry      # print the next round of every unfinished variant
-    env/bin/python orchestrator.py --report   # rewrite method/result_test.md only
-Stop after the current job: touch orch/STOP. A single variant: env/bin/python orch/settings/<model>_<table>.py
+Each table gets at most BUDGET_H GPU hours (orch/table*.py), shared by its backbones, and stops earlier when every
+(backbone, setting) cell beats paper CoCoA or the planner has nothing new to try. Parameters are selected and
+steered on the TEST split of fold 0. Restartable (state in orch/state.json). Stop after the current job:
+touch orch/STOP.
 """
 import argparse
 
 from orch import core as C
-from orch.variant import run_variant
+from orch import table1, table15
+from orch.runner import run_table
 
-PLAN = [("qwen3_8b", "T1"), ("mistral_7b", "T1"), ("llama3_8b", "T1"),
-        ("llama3_8b", "T15"), ("qwen3_8b", "T15"), ("mistral_7b", "T15")]
+TABLES = {"1": table1, "15": table15}
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--table", choices=TABLES)
     ap.add_argument("--dry", action="store_true")
     ap.add_argument("--report", action="store_true")
     a = ap.parse_args()
     if a.report:
-        C.write_report(PLAN)
+        C.write_report()
         return
+    if not a.table:
+        ap.error("--table 1 or --table 15 is required")
+    cfg = TABLES[a.table]
     if a.dry:
-        for model, table in PLAN:
-            run_variant(model, table, PLAN, dry=True)
+        run_table(cfg, dry=True)
         return
     C.STOP.unlink(missing_ok=True)
     with C.GpuLock():
-        C.event(f"orchestrator start, plan {PLAN}, budget {C.BUDGET_H:g} h per variant")
-        for model, table in PLAN:
-            run_variant(model, table, PLAN)
-        C.event("plan finished")
-        C.write_report(PLAN)
+        C.event(f"orchestrator start: table {cfg.TABLE}, backbones {cfg.MODELS}, budget {cfg.BUDGET_H:g} h")
+        run_table(cfg)
 
 
 if __name__ == "__main__":
