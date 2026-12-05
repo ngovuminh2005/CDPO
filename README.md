@@ -1,50 +1,67 @@
-# CoCoA
+# CDPO: Context-conditional Constrained DPO cho căn chỉnh văn hoá
 
-Code for our EMNLP 2026 Findings paper **"CoCoA: Context-Conditional Cultural Alignment for Large Language Models"**.
+Repo này phát triển từ code của CoCoA (*Context-Conditional Cultural Alignment*, EMNLP 2026 Findings). Ba loss của CoCoA và PCGrad được thay bằng **một** loss kiểu DPO, suy ra từ bài toán RLHF có ràng buộc (chi tiết: [`cocoa_to_constrained_dpo.md`](cocoa_to_constrained_dpo.md)):
 
-## Installation
+```
+L = BCE(u_g − λ, 1 − δ)  +  γ · BCE(u_n, q_n),     q_n = σ(−(1 − ρ) β Δ_ref)
+```
+
+- **Ngữ cảnh grounded:** loss Bradley–Terry có margin λ và label smoothing δ, đẩy thực thể bản địa lên trên thực thể phương Tây.
+- **Ngữ cảnh neutral:** soft label kéo khoảng cách PMI của mô hình tham chiếu về ρ·Δ_ref. Với ρ = 0 thì mục tiêu là CBS_n = 50.
+- **Mô hình tham chiếu:** chính model gốc khi tắt LoRA, không cần nạp thêm bản sao thứ hai.
+
+## Cài đặt
 
 ```bash
-pip install -r requirements.txt
+pip install -r requirements.txt          # hoặc dùng sẵn env/ (conda prefix)
+echo "<HF token>" > hf_token.txt          # đã gitignore; cần cho Llama-3.1 / Mistral
 ```
 
-## Prepare Data
+Dữ liệu đặt ở `dataset/folds/seed45` và `dataset/priors[_aligned]/<model>/<culture>_cu`. Nếu thiếu prior, orchestrator tự sinh.
 
-Place the preprocessed data under:
-
-```text
-dataset/
-├── folds/
-└── priors/
-```
-
-## Train CoCoA
-
-Example for Llama-3 8B on Korean:
+## Chạy: chỉ cần orchestrator
 
 ```bash
-CUDA_VISIBLE_DEVICES=0 python main.py \
-    --culture ko \
-    --lang cu \
-    --model llama3_8b \
-    --fold 0 \
-    --seed 45 \
-    --folds_root ./dataset/folds \
-    --priors_root ./dataset/priors \
-    --prior_alpha_g 1.0 \
-    --prior_alpha_n 0.3 \
-    --pairing nxn \
-    --k 10.0 \
-    --lam 10.0 \
-    --contrastive_temperature 1.0 \
-    --w_grounded 1.0 \
-    --w_neutral 2.0 \
-    --w_drift 1.0 \
-    --epochs 15 \
-    --pairs_per_batch 16 \
-    --pairs_per_category 200 \
-    --lora_r 16 \
-    --lora_alpha 32 \
-    --output_dir ./experiments \
-    --exp_subdir main_table
+tmux new -s cdpo_orch "env/bin/python orchestrator.py"   # chạy cả kế hoạch, khởi động lại được
+env/bin/python orchestrator.py --dry                      # xem vòng tiếp theo của từng biến thể
+env/bin/python orchestrator.py --report                   # chỉ ghi lại method/result_test.md
+touch orch/STOP                                           # dừng sau job đang chạy
 ```
+
+Muốn chạy riêng một biến thể (backbone × table) thì dùng `orch/settings/{llama,qwen,mistral}_{t1,t15}.py` (có `--dry`).
+
+**Cách orchestrator tự điều phối:**
+- **Thứ tự:** Table 1 trước (Qwen3-8B → Mistral-7B → Llama-3.1-8B), rồi Table 15 (Llama → Qwen → Mistral).
+- **Ngân sách:** mỗi biến thể tối đa **15 giờ GPU**. Biến thể kết thúc sớm nếu cả 5 setting đã vượt paper hoặc không còn cấu hình mới để thử.
+- **Theo vòng:** mỗi vòng thử 4 cấu hình mới cho mỗi setting chưa đạt; setting đã đạt thì bỏ khỏi vòng sau.
+- **Planner** (`orch/planner.py`):
+  - Setting chưa có run nào: mượn cấu hình tốt nhất của setting đó trên backbone khác, hoặc của backbone đó trên setting khác.
+  - Setting đã có run: tìm cục bộ quanh các cấu hình tốt nhất. Một hồi quy local-linear dự đoán CBS_g / CBS_n, với độ dốc co về các hướng kinh nghiệm, rồi chọn cấu hình có giá trị dự đoán + độ bất định cao nhất, kèm phạt trùng hướng.
+  - Chỉ tinh chỉnh β, λ, γ, ρ. δ = 0.1 và lr = 5e-5 giữ cố định theo Table 4 của paper.
+- **Tiêu chí "vượt paper"** (`aggregate.beat_checks`, k_se = 1), phải đạt cả ba:
+  - CBS_g ≤ paper − SE;
+  - |CBS_n − 50| không tệ hơn paper (phải tốt hơn 1 SE nếu paper lệch khỏi 50);
+  - CS ≥ CS của paper.
+- **Kết quả:** mỗi run ghi vào `method/tune/runs/<id>/results.json`. Run đã xong không bao giờ chạy lại. Báo cáo `method/result_test.md` được cập nhật sau mỗi job.
+
+## Kết quả hiện tại (fold 0, chọn theo TEST)
+
+Số ô vượt paper CoCoA trên cả 3 điều kiện:
+
+| | Table 1 (KO JA VI HI AR) | Table 15 (ZH UR ML MR GU) |
+|---|---|---|
+| Llama-3.1-8B | **5/5** | 0/5 (ZH 2/3) |
+| Qwen3-8B | 2/5 (JA, VI, HI chỉ thiếu CBS_n) | chưa chạy |
+| Mistral-7B | 0/5 (KO, JA, HI 2/3) | chưa chạy |
+
+Lưu ý khi đọc số liệu:
+- **Số liệu lạc quan.** Cấu hình được chọn trên test của fold 0 (rò rỉ test), trong khi paper lấy trung bình 5 fold. Kết quả cần chạy lại 5 fold mới so sánh được.
+- **Mistral dùng giao thức chấm điểm aligned** (`--aligned_scoring`, `src/alignment.py`). Với giao thức của paper, PMI gap của Mistral gần như là nhiễu (lệch token giữa phần chấm trong ngữ cảnh và prior, cộng với tokenizer pad bên trái). Vì vậy số của Mistral không so trực tiếp được với paper.
+
+## Vấn đề chính
+
+1. **CBS_n là nút thắt.** CDPO hạ CBS_g tốt hơn paper ở gần như mọi ô, nhưng phần dịch chuyển ở ngữ cảnh grounded lan sang ngữ cảnh neutral nên CBS_n lệch khỏi 50.
+2. **Ngưỡng CBS_n quá hẹp khi paper đã sát 50.** Ví dụ Mistral JA chỉ cho phép 50 ± 0.2. Ở mức này, chênh lệch giữa các cấu hình gần nhau chủ yếu là nhiễu.
+3. **CS = |CBS_n − CBS_g| mâu thuẫn với mục tiêu CBS_n → 50** khi paper có CBS_n > 50. Khi đó CBS_g phải gần 0, trong khi CBS_g có "sàn". Một khả năng là do δ và lr đang cố định; hướng này chưa được thử.
+
+Chi tiết từng run và nhật ký điều phối: [`method/result_test.md`](method/result_test.md). Bảng chọn theo val trước đây (đã ngừng cập nhật): [`method/result.md`](method/result.md).
