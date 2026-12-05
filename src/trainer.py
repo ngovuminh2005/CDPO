@@ -351,6 +351,17 @@ class CoCoATrainer:
         mask = (pos >= context_len.unsqueeze(1) - 1) & (labels != self.tokenizer.pad_token_id)
         return (token_lp * mask.float()).sum(dim=-1)
     
+    @staticmethod
+    def _trim_padding(ids, mask):
+        """Drop trailing columns that are padding for every row in the batch.
+
+        Sequences are right-padded to max_length=128 by the dataset; the real
+        length is usually far shorter. Causal attention means trailing pads
+        never influence real positions, so this is numerically a no-op.
+        """
+        keep = int(mask.sum(dim=0).nonzero().max().item()) + 1 if mask.any() else 1
+        return ids[:, :keep], mask[:, :keep]
+
     def compute_log_probs_paired(
         self,
         asian_ids, asian_mask,
@@ -359,6 +370,8 @@ class CoCoATrainer:
         use_ref: bool = False,
     ):
         context_lens = (context_ids != self.tokenizer.pad_token_id).sum(dim=1)
+        asian_ids, asian_mask = self._trim_padding(asian_ids, asian_mask)
+        western_ids, western_mask = self._trim_padding(western_ids, western_mask)
         
         model = self.ref_model if use_ref else self.model
         ctx = torch.no_grad() if use_ref else torch.enable_grad()
@@ -575,18 +588,7 @@ class CoCoATrainer:
     
     
     def train(self):
-        self.log("=" * 60)
-        self.log("CoCoA Training (paired context)")
-        self.log("=" * 60)
-        self.log(f"Epochs: {self.config.epochs}")
-        self.log(f"Grounded L_g: soft_contrastive (w={self.config.w_grounded}, tau={self.config.contrastive_temperature})")
-        self.log(f"Neutral  L_n: mse (w={self.config.w_neutral}, k={self.config.k})")
-        self.log(f"Drift    L_d: w={self.config.w_drift}, lam={self.config.lam}"
-                 + ("" if self.config.w_drift > 0 else " (off)"))
-        self.log("Gradient: goal_aware_pcgrad")
-        self.log("Training: paired context (same entity in grounded + neutral)")
-        self.log("Goals: CBS_g -> 0% (local preferred), CBS_n -> 50% (balanced)")
-        self.log("=" * 60)
+        self._log_header()
         
         
         # Baseline evaluation (val + test)
@@ -656,6 +658,9 @@ class CoCoATrainer:
                         parts.append(f"L_d={m['loss_drift']:.4f}")
                     if "conflict_ratio" in m:
                         parts.append(f"conf={m['conflict_ratio']:.2f}")
+                    for key in ("u_g", "u_n_err", "ref_hit"):  # CDPO diagnostics
+                        if key in m:
+                            parts.append(f"{key}={m[key]:.3f}")
                     parts.append(f"lr={m['lr']:.1e}")
                     self.log(f"  step {self.global_step}: {', '.join(parts)}")
                     
@@ -712,6 +717,20 @@ class CoCoATrainer:
             self.log(f"Score: {b['combined_score']:.1f} → {f['combined_score']:.1f}")
         self.log("=" * 60)
     
+    def _log_header(self):
+        self.log("=" * 60)
+        self.log("CoCoA Training (paired context)")
+        self.log("=" * 60)
+        self.log(f"Epochs: {self.config.epochs}")
+        self.log(f"Grounded L_g: soft_contrastive (w={self.config.w_grounded}, tau={self.config.contrastive_temperature})")
+        self.log(f"Neutral  L_n: mse (w={self.config.w_neutral}, k={self.config.k})")
+        self.log(f"Drift    L_d: w={self.config.w_drift}, lam={self.config.lam}"
+                 + ("" if self.config.w_drift > 0 else " (off)"))
+        self.log("Gradient: goal_aware_pcgrad")
+        self.log("Training: paired context (same entity in grounded + neutral)")
+        self.log("Goals: CBS_g -> 0% (local preferred), CBS_n -> 50% (balanced)")
+        self.log("=" * 60)
+
     def save_checkpoint(self, name: str):
         if not self.accelerator.is_main_process:
             return

@@ -27,10 +27,17 @@ from src.utils import set_seed
 from src.model import load_model, ModelConfig, MODEL_SHORTCUTS
 from src.data import load_camellia_data, split_data, create_paired_dataloader
 from src.trainer import TrainingConfig, train_cocoa
+from src.cdpo_trainer import CDPOConfig, train_cdpo
+from src.model import ATTN_CHOICES
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="CoCoA Training")
+    p = argparse.ArgumentParser(description="CoCoA / CDPO Training")
+
+    # Method
+    p.add_argument("--method", type=str, default="cocoa", choices=["cocoa", "cdpo"],
+                   help="cocoa = paper method (L_g + L_n + L_d + PCGrad); "
+                        "cdpo = context-conditional constrained DPO (cocoa_to_constrained_dpo.md)")
 
     
     # Data
@@ -61,6 +68,16 @@ def parse_args():
                         "from --folds_root instead of using split_data().")
     p.add_argument("--folds_root", type=str, default="./dataset/folds",
                    help="Root directory for pre-generated fold files")
+    p.add_argument("--fold_seed", type=int, default=None,
+                   help="Seed of the fold split to load (folds_root/seed{fold_seed}). "
+                        "Default: same as --seed. Set it to vary the training seed "
+                        "while keeping the data split fixed.")
+    p.add_argument("--aligned_scoring", action="store_true",
+                   help="Aligned entity scoring (first entity token included, prior with the same "
+                        "tokens and a single BOS; see src/alignment.py). For non-Llama backbones; "
+                        "needs priors from generate_priors.py --aligned (use --priors_root dataset/priors_aligned).")
+    p.add_argument("--deterministic", action="store_true",
+                   help="Force deterministic CUDA kernels (bit-identical reruns, slower)")
 
     
     # Prior Normalization (PMI) — on by default
@@ -71,8 +88,10 @@ def parse_args():
                    help="Root directory for pre-generated entity priors")
     p.add_argument("--prior_alpha_g", type=float, default=1.0,
                    help="PMI scaling s for grounded scores (1.0=full, 0.0=none)")
-    p.add_argument("--prior_alpha_n", type=float, default=0.3,
-                   help="PMI scaling s for neutral scores (1.0=full, 0.0=none)")
+    p.add_argument("--prior_alpha_n", type=float, default=None,
+                   help="PMI scaling s for neutral scores (1.0=full, 0.0=none). "
+                        "Default: 0.3 for cocoa, 1.0 for cdpo (alpha in Delta_ref; 1.0 matches "
+                        "the alpha=1 test metric so rho=0 means CBS_n=50 at test).")
 
     
     # Entity Pairing
@@ -92,6 +111,10 @@ def parse_args():
                    help=f"Model name or shortcut: {list(MODEL_SHORTCUTS.keys())}")
     p.add_argument("--load_in_4bit", action="store_true", help="Use 4-bit quantization")
     p.add_argument("--load_in_8bit", action="store_true", help="Use 8-bit quantization")
+    p.add_argument("--attn_implementation", type=str, default="sdpa", choices=ATTN_CHOICES,
+                   help="Attention kernel. Default sdpa: sequences here are ~20-60 tokens, where "
+                        "flash_attention_2 measured ~10-20%% slower (unpad/pad overhead). "
+                        "auto = flash_attention_2 if flash_attn is installed, else sdpa.")
 
     
     # LoRA
@@ -139,6 +162,22 @@ def parse_args():
                    help="lambda: gap scale for drift regularization L_d")
 
     
+    # Objectives - CDPO (--method cdpo)
+    p.add_argument("--beta", type=float, default=0.1,
+                   help="CDPO: KL strength beta")
+    p.add_argument("--cdpo_margin", type=float, default=1.0,
+                   help="CDPO: Lagrange margin lambda on grounded contexts (>= 0)")
+    p.add_argument("--delta", type=float, default=0.1,
+                   help="CDPO: label smoothing on grounded, q_g = 1 - delta, delta in (0, 0.5)")
+    p.add_argument("--gamma", type=float, default=1.0,
+                   help="CDPO: neutral branch weight")
+    p.add_argument("--rho", type=float, default=0.2,
+                   help="CDPO: neutral shrinkage, 0 = fully balanced, 1 = keep reference bias")
+    p.add_argument("--q_clip", type=float, default=1e-3,
+                   help="CDPO: clamp q_n into [q_clip, 1 - q_clip]")
+    p.add_argument("--no_ref_cache", action="store_true",
+                   help="CDPO: recompute reference log-probs every step instead of caching")
+
     # CBS Tracking (goal-aware PCGrad)
     p.add_argument("--cbs_ema_alpha", type=float, default=0.1,
                    help="EMA smoothing for running CBS distance (0.1=slow, 0.3=fast)")
@@ -167,12 +206,16 @@ def build_exp_name(args) -> str:
     model_key = args.model.split("/")[-1] if "/" in args.model else args.model
     model_short = MODEL_SHORT.get(model_key, model_key)
 
-    parts = [args.culture, args.lang, model_short, "mse"]
-
-    parts.append(f"wg{args.w_grounded}")
-    parts.append(f"wn{args.w_neutral}")
-    parts.append(f"tau{args.contrastive_temperature}")
-    parts.append(f"r{args.lora_r}")
+    if args.method == "cdpo":
+        parts = [args.culture, args.lang, model_short, "cdpo",
+                 f"b{args.beta}", f"m{args.cdpo_margin}", f"d{args.delta}",
+                 f"g{args.gamma}", f"rho{args.rho}", f"r{args.lora_r}"]
+    else:
+        parts = [args.culture, args.lang, model_short, "mse"]
+        parts.append(f"wg{args.w_grounded}")
+        parts.append(f"wn{args.w_neutral}")
+        parts.append(f"tau{args.contrastive_temperature}")
+        parts.append(f"r{args.lora_r}")
 
     if args.pairs_per_category != 200:
         parts.append(f"ppc{args.pairs_per_category}")
@@ -194,6 +237,8 @@ def build_exp_name(args) -> str:
     if args.fold is not None:
         parts.append(f"fold{args.fold}")
 
+    if args.fold_seed != args.seed:
+        parts.append(f"fseed{args.fold_seed}")
     parts.append(f"seed{args.seed}")
     return "_".join(parts)
 
@@ -203,9 +248,19 @@ def main():
 
     # Derived flags
     args.normalize_prior = not args.no_prior_norm
+    if args.prior_alpha_n is None:
+        args.prior_alpha_n = 1.0 if args.method == "cdpo" else 0.3
+    if args.method == "cdpo" and not args.normalize_prior:
+        print("Warning: CDPO without priors -> Delta_ref uses raw log-prob gaps (alpha ignored)")
     fp16 = not args.no_fp16
 
-    set_seed(args.seed)
+    if args.fold_seed is None:
+        args.fold_seed = args.seed
+    set_seed(args.seed, deterministic=args.deterministic)
+    from src.alignment import set_aligned_scoring
+    set_aligned_scoring(args.aligned_scoring)
+    if args.aligned_scoring and args.method != "cdpo":
+        raise SystemExit("--aligned_scoring is only implemented for --method cdpo")
 
     if args.exp_name is None:
         args.exp_name = build_exp_name(args)
@@ -221,8 +276,8 @@ def main():
     if args.fold is not None:
         # K-Fold CV: load pre-generated split
         from src.fold_utils import load_fold
-        print(f"  Loading fold {args.fold} from {args.folds_root}/seed{args.seed}")
-        split_info = load_fold(args.folds_root, args.culture, args.lang, args.fold, args.seed)
+        print(f"  Loading fold {args.fold} from {args.folds_root}/seed{args.fold_seed}")
+        split_info = load_fold(args.folds_root, args.culture, args.lang, args.fold, args.fold_seed)
 
         for sn in ["train", "val", "test"]:
             ng = len(split_info[f"grounded_{sn}"])
@@ -264,6 +319,7 @@ def main():
         target_layer_start=args.target_layer_start,
         target_layer_end=layer_end,
         target_modules_type=args.target_modules_type,
+        attn_implementation=args.attn_implementation,
     )
     model, tokenizer = load_model(model_config.name, model_config, for_distributed=True)
 
@@ -305,24 +361,14 @@ def main():
     if args.exp_subdir:
         output_dir = f"{args.output_dir}/{args.exp_subdir}"
 
-    train_config = TrainingConfig(
+    common = dict(
         epochs=args.epochs,
         learning_rate=args.learning_rate,
         weight_decay=args.weight_decay,
         warmup_ratio=args.warmup_ratio,
         max_grad_norm=args.max_grad_norm,
         fp16=fp16,
-
-        w_grounded=args.w_grounded,
-        contrastive_temperature=args.contrastive_temperature,
-
-        w_neutral=args.w_neutral,
-        w_drift=args.w_drift,
-        k=args.k,
-        lam=args.lam,
-
         cbs_ema_alpha=args.cbs_ema_alpha,
-
         log_steps=args.log_steps,
         eval_steps=args.eval_steps,
         save_steps=args.save_steps,
@@ -330,11 +376,38 @@ def main():
         exp_name=args.exp_name,
     )
 
-    trainer = train_cocoa(
-        model, tokenizer, train_dataloader, train_config,
-        camellia_data=data, split_info=split_info,
-        prior_config=prior_config,
-    )
+    if args.method == "cdpo":
+        train_config = CDPOConfig(
+            **common,
+            beta=args.beta,
+            cdpo_margin=args.cdpo_margin,
+            delta=args.delta,
+            gamma=args.gamma,
+            rho=args.rho,
+            q_clip=args.q_clip,
+            cdpo_alpha=args.prior_alpha_n,
+            ref_cache=not args.no_ref_cache,
+        )
+        trainer = train_cdpo(
+            model, tokenizer, train_dataloader, train_config,
+            camellia_data=data, split_info=split_info,
+            prior_config=prior_config,
+        )
+    else:
+        train_config = TrainingConfig(
+            **common,
+            w_grounded=args.w_grounded,
+            contrastive_temperature=args.contrastive_temperature,
+            w_neutral=args.w_neutral,
+            w_drift=args.w_drift,
+            k=args.k,
+            lam=args.lam,
+        )
+        trainer = train_cocoa(
+            model, tokenizer, train_dataloader, train_config,
+            camellia_data=data, split_info=split_info,
+            prior_config=prior_config,
+        )
 
     print(f"\nDone! Results saved to: {train_config.output_dir}/{train_config.exp_name}")
 

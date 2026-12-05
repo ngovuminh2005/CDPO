@@ -803,7 +803,10 @@ def build_category_data(
         neutral_by_type.setdefault(raw, []).append(row["context"])
     
     # Map each raw type to entity keys
-    for raw_type in set(list(grounded_by_type.keys()) + list(neutral_by_type.keys())):
+    # sorted(): set iteration order of strings depends on the per-process hash
+    # seed, which made category order (and hence the sampled pairs) differ
+    # between runs with the same --seed.
+    for raw_type in sorted(set(grounded_by_type) | set(neutral_by_type)):
         alias = ENTITY_TYPE_ALIASES.get(raw_type.lower(), raw_type.lower())
         
         if alias == "names-both":
@@ -954,7 +957,17 @@ class PairedDataset(Dataset):
         g_ctx_ids, g_ctx_mask = tok(g_prefix)
         n_ctx_ids, n_ctx_mask = tok(n_prefix)
         
+        # Aligned scoring: index of the first entity token for each of the 4 sequences
+        from . import alignment
+        starts = {}
+        if alignment.ALIGNED_SCORING:
+            for key, pre, txt in (("g_asian_start", g_prefix, g_asian_text), ("g_western_start", g_prefix, g_western_text),
+                                  ("n_asian_start", n_prefix, n_asian_text), ("n_western_start", n_prefix, n_western_text)):
+                starts[key] = alignment.entity_start(self.tokenizer(pre)["input_ids"],
+                                                     self.tokenizer(txt)["input_ids"][:self.max_length])
+
         result = {
+            **starts,
             # Grounded (loss G)
             "g_asian_input_ids": g_a_ids,
             "g_asian_attention_mask": g_a_mask,
@@ -970,6 +983,9 @@ class PairedDataset(Dataset):
             # Entity strings (for prior lookup — grounded side)
             "asian_entity": asian,
             "western_entity": western,
+            # Raw context templates (keys for the CDPO reference log-prob cache)
+            "g_context": g_ctx,
+            "n_context": n_ctx,
         }
         
         # Unpaired: neutral uses different entities, need separate prior lookup

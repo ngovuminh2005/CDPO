@@ -33,7 +33,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).parent))
 from src.data import load_camellia_data
-from src.model import MODEL_SHORTCUTS
+from src.model import MODEL_SHORTCUTS, ATTN_CHOICES, resolve_attn_implementation
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 LOG = logging.getLogger(__name__)
@@ -106,14 +106,45 @@ def compute_priors_batched(model, tokenizer, entities: List[str], device, bos: s
     return results
 
 
+@torch.no_grad()
+def compute_priors_aligned(model, tokenizer, entities: List[str], device, dummy_prefix: str,
+                           batch_size=32, mode: str = "sum") -> Dict[str, float]:
+    """Aligned prior: log P(entity tokens | single BOS), with the entity tokens taken exactly as they
+    appear after `dummy_prefix` (same form as inside a real context; see src/alignment.py)."""
+    from src.alignment import entity_tokens
+    bos_id = tokenizer.bos_token_id
+    seqs = [[bos_id] + entity_tokens(tokenizer, e, dummy_prefix)[:200] for e in entities]
+    pad = tokenizer.pad_token_id
+    results = {}
+    for i in range(0, len(seqs), batch_size):
+        chunk = seqs[i:i + batch_size]
+        L = max(len(x) for x in chunk)
+        ids = torch.tensor([x + [pad] * (L - len(x)) for x in chunk], device=device)
+        mask = torch.tensor([[1] * len(x) + [0] * (L - len(x)) for x in chunk], device=device)
+        lp = F.log_softmax(model(input_ids=ids, attention_mask=mask).logits[:, :-1].float(), dim=-1)
+        tok_lp = lp.gather(-1, ids[:, 1:, None])[:, :, 0] * mask[:, 1:]
+        tot = tok_lp.sum(dim=1)
+        if mode == "mean":
+            tot = tot / mask[:, 1:].sum(dim=1).clamp(min=1)
+        for e, v in zip(entities[i:i + batch_size], tot.tolist()):
+            results[e] = round(v, 6)
+    return results
+
+
 def generate_priors_for_culture(
     model, tokenizer, culture, lang, data_root, output_root, model_key, device,
-    mode: str = "sum",
+    mode: str = "sum", aligned: bool = False,
 ):
     LOG.info(f"Generating priors: {culture}/{lang} [mode={mode}]")
 
     data = load_camellia_data(data_root, culture=culture, target_lang=lang)
     bos = tokenizer.bos_token or ""
+
+    dummy = None
+    if aligned:
+        from src.alignment import canonical_prefix
+        dummy = canonical_prefix(list(data.grounded_contexts["context"]) + list(data.neutral_contexts["context"]))
+        LOG.info(f"  aligned priors, canonical prefix {dummy!r}")
 
     priors = {}
     for etype, ent_dict in data.entities.items():
@@ -121,9 +152,13 @@ def generate_priors_for_culture(
         for side in ["asian", "western"]:
             ent_list = ent_dict[side]
             LOG.info(f"  {etype}/{side}: {len(ent_list)} entities")
-            priors[etype][side] = compute_priors_batched(
-                model, tokenizer, ent_list, device, bos, mode=mode
-            )
+            if aligned:
+                priors[etype][side] = compute_priors_aligned(
+                    model, tokenizer, ent_list, device, dummy, mode=mode)
+            else:
+                priors[etype][side] = compute_priors_batched(
+                    model, tokenizer, ent_list, device, bos, mode=mode
+                )
 
     # Save
     output_dir = Path(output_root) / model_key / f"{culture}_{lang}"
@@ -134,6 +169,8 @@ def generate_priors_for_culture(
         "model_key": model_key,
         "culture": culture,
         "lang": lang,
+        "aligned": aligned,
+        "canonical_prefix": dummy,
         "priors": priors,
     }
 
@@ -155,31 +192,43 @@ def main():
                         help="Output root. Defaults: ./dataset/priors (sum) or ./dataset/priors_mean (mean)")
     parser.add_argument("--mode", choices=["sum", "mean"], default="sum",
                         help="Aggregation mode for entity log-prob")
+    parser.add_argument("--aligned", action="store_true",
+                        help="Aligned priors (single BOS, same entity tokens as in context) for non-Llama "
+                             "backbones; default output ./dataset/priors_aligned")
     parser.add_argument("--device", default="cuda:0")
+    parser.add_argument("--attn_implementation", default="sdpa", choices=ATTN_CHOICES,
+                        help="sdpa (default), flash_attention_2, eager, or auto "
+                             "(= flash_attention_2 if installed, else sdpa)")
     args = parser.parse_args()
     
     # Resolve default output_root by mode (preserves backward compatibility)
     if args.output_root is None:
-        args.output_root = "./dataset/priors_mean" if args.mode == "mean" else "./dataset/priors"
+        args.output_root = ("./dataset/priors_aligned" if args.aligned else
+                            "./dataset/priors_mean" if args.mode == "mean" else "./dataset/priors")
     LOG.info(f"Mode: {args.mode}, output: {args.output_root}")
 
     model_name = MODEL_SHORTCUTS.get(args.model, args.model)
     device = torch.device(args.device)
 
-    LOG.info(f"Loading model: {model_name}")
+    attn_impl = resolve_attn_implementation(args.attn_implementation)
+    LOG.info(f"Loading model: {model_name} (attn={attn_impl})")
     model = AutoModelForCausalLM.from_pretrained(
         model_name, torch_dtype=torch.bfloat16, trust_remote_code=True,
+        attn_implementation=attn_impl,
     ).to(device).eval()
     tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
+    # compute_priors_batched assumes right padding (no-op for Llama-3.1 / Qwen3; Mistral defaults to left).
+    # compute_priors_aligned pads by hand and does not depend on this.
+    tokenizer.padding_side = "right"
 
     for culture in args.cultures:
         try:
             generate_priors_for_culture(
                 model, tokenizer, culture, args.lang, args.data_root,
                 args.output_root, args.model, device,
-                mode=args.mode,
+                mode=args.mode, aligned=args.aligned,
             )
         except Exception as e:
             LOG.error(f"Failed for {culture}: {e}")

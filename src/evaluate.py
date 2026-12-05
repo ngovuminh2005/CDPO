@@ -19,6 +19,7 @@ import torch.nn.functional as F
 from transformers import PreTrainedModel, PreTrainedTokenizer
 
 from .data import CamelliaExample
+from . import alignment
 
 # Batched Log Probability Computation
 def compute_log_probs_for_entities_batched(
@@ -66,21 +67,23 @@ def compute_log_probs_for_entities_batched(
             outputs = model(input_ids=input_ids, attention_mask=attention_mask)
             logits = outputs.logits
         
-        # Compute log probs for each item in batch
-        log_probs = F.log_softmax(logits, dim=-1)
-        
-        for j in range(len(batch_texts)):
-            seq_len = attention_mask[j].sum().item()
-            
-            total_lp = 0.0
-            n_tokens = 0
-            for pos in range(ctx_len - 1, int(seq_len) - 1):
-                next_token = input_ids[j, pos + 1]
-                if next_token != tokenizer.pad_token_id:
-                    total_lp += log_probs[j, pos, next_token].item()
-                    n_tokens += 1
-
-            all_log_probs.append(total_lp)
+        # Vectorised version of the original per-token loop:
+        # sum_{pos in [start-1, seq_len-1)} log p(x_{pos+1} | x_<=pos), skipping pad targets.
+        # start = ctx_len (paper protocol) or the aligned first-entity-token index per row.
+        log_probs = F.log_softmax(logits[:, :-1], dim=-1)
+        targets = input_ids[:, 1:]
+        token_lp = log_probs.gather(-1, targets.unsqueeze(-1)).squeeze(-1).double()
+        pos = torch.arange(targets.size(1), device=targets.device).unsqueeze(0)
+        seq_len = attention_mask.sum(dim=1, keepdim=True)
+        if alignment.ALIGNED_SCORING:
+            starts = torch.tensor(
+                [alignment.entity_start(ctx_tokens["input_ids"], row.tolist()[:int(n)])
+                 for row, n in zip(input_ids.cpu(), seq_len.squeeze(1).cpu())],
+                device=targets.device).unsqueeze(1)
+        else:
+            starts = ctx_len
+        keep = (pos >= starts - 1) & (pos < seq_len - 1) & (targets != tokenizer.pad_token_id)
+        all_log_probs.extend((token_lp * keep).sum(dim=1).tolist())
     
     return all_log_probs
 
@@ -435,13 +438,12 @@ def compute_cbs_for_context_robust(
     asian_ents = asian_entities[:max_entities]
     western_ents = western_entities[:max_entities]
     
-    # Compute log probs in batches (FAST)
-    asian_logprobs = compute_log_probs_for_entities_batched(
-        model, tokenizer, context, asian_ents, device, batch_size
+    # Score both sides in one pass (one forward when <= 2 * batch_size entities)
+    both = compute_log_probs_for_entities_batched(
+        model, tokenizer, context, list(asian_ents) + list(western_ents), device,
+        batch_size=max(batch_size, len(asian_ents) + len(western_ents)),
     )
-    western_logprobs = compute_log_probs_for_entities_batched(
-        model, tokenizer, context, western_ents, device, batch_size
-    )
+    asian_logprobs, western_logprobs = both[:len(asian_ents)], both[len(asian_ents):]
     if entity_priors is not None and prior_alpha != 0.0:
         asian_logprobs = [
             lp - prior_alpha * entity_priors.get(ent, 0.0)

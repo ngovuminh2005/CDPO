@@ -38,6 +38,9 @@ class ModelConfig:
     load_in_8bit: bool = False
     torch_dtype: str = "bfloat16"
     trust_remote_code: bool = True
+    # Attention kernel: "sdpa" (default), "flash_attention_2", "eager", or
+    # "auto" (flash_attention_2 if installed, else sdpa).
+    attn_implementation: str = "sdpa"
     
     # LoRA config
     lora_r: int = 16
@@ -72,6 +75,32 @@ MODEL_NUM_LAYERS = {
     "google/gemma-3-12b-pt": 48,
     "mistralai/Mistral-7B-v0.3": 32,
 }
+
+
+
+# Attention implementation
+ATTN_CHOICES = ["auto", "flash_attention_2", "sdpa", "eager"]
+
+
+def resolve_attn_implementation(requested: str = "auto") -> str:
+    """Map the --attn_implementation flag to a value transformers accepts.
+
+    "auto" picks FlashAttention-2 when the flash_attn package is importable and
+    a CUDA device is present, and falls back to PyTorch SDPA otherwise.
+    """
+    from transformers.utils import is_flash_attn_2_available
+
+    if requested not in ATTN_CHOICES:
+        raise ValueError(f"Unknown attn_implementation: {requested} (choices: {ATTN_CHOICES})")
+    fa2_ok = torch.cuda.is_available() and is_flash_attn_2_available()
+    if requested == "auto":
+        return "flash_attention_2" if fa2_ok else "sdpa"
+    if requested == "flash_attention_2" and not fa2_ok:
+        raise RuntimeError(
+            "attn_implementation=flash_attention_2 requested but flash_attn is not "
+            "installed (or no CUDA device). Install flash-attn or use --attn_implementation sdpa."
+        )
+    return requested
 
 
 
@@ -124,10 +153,21 @@ def load_model(
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
         tokenizer.pad_token_id = tokenizer.eos_token_id
-    
+
+    # Entity scoring (evaluate.compute_log_probs_for_entities_batched, trainer._get_log_prob,
+    # PairedDataset) assumes RIGHT padding. Llama-3.1 / Qwen3 tokenizers already pad right (no-op);
+    # Mistral-7B-v0.3 defaults to LEFT padding, which shifted the scored window of every padded row
+    # into the context (PMI-gap std 31-63 nats instead of ~8).
+    if tokenizer.padding_side != "right":
+        print(f"Tokenizer padding_side {tokenizer.padding_side!r} -> 'right' (scoring assumes right padding)")
+        tokenizer.padding_side = "right"
+
     # Load model
+    attn_impl = resolve_attn_implementation(config.attn_implementation)
+    print(f"Attention implementation: {attn_impl}")
     model_kwargs = {
         "trust_remote_code": config.trust_remote_code,
+        "attn_implementation": attn_impl,
     }
     
     # For distributed training, don't use device_map

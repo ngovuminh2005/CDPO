@@ -19,7 +19,16 @@ import torch.distributed as dist
 
 
 # Seed Management
-def set_seed(seed: int):
+def set_seed(seed: int, deterministic: bool = False):
+    """Seed python/numpy/torch RNGs.
+
+    deterministic=True additionally forces deterministic CUDA kernels
+    (torch.use_deterministic_algorithms + cuBLAS workspace config), which
+    makes repeated runs bit-identical at some speed cost. CUBLAS_WORKSPACE_CONFIG
+    only takes effect if set before the first cuBLAS call, so call this early.
+    """
+    if deterministic:
+        os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -32,10 +41,14 @@ def set_seed(seed: int):
         torch.backends.cudnn.deterministic = True
         torch.backends.cudnn.benchmark = False
     
-    # For Python hash
+    if deterministic:
+        torch.use_deterministic_algorithms(True, warn_only=True)
+
+    # Note: this only affects child processes; the current interpreter's hash
+    # seed is fixed at startup. Code must not depend on set/dict-of-set order.
     os.environ["PYTHONHASHSEED"] = str(seed)
     
-    print(f"Random seed set to {seed}")
+    print(f"Random seed set to {seed}" + (" (deterministic kernels)" if deterministic else ""))
 
 
 
