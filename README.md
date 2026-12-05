@@ -42,14 +42,7 @@ ln -s grounded-contexts-causal-lms-pakistan.xlsx \
 python generate_folds.py --lang cu --seed 45                    # -> dataset/folds/seed45
 ```
 
-**4. Prior PMI.** Orchestrator tự sinh prior còn thiếu trước mỗi job. Muốn sinh trước thì chạy:
-
-```bash
-export HF_TOKEN=$(tr -d '[:space:]' < hf_token.txt)
-python generate_priors.py --model llama3_8b --lang cu --device cuda:0          # Llama / Qwen: dataset/priors
-python generate_priors.py --model mistral_7b --lang cu --device cuda:0 \
-    --aligned --output_root ./dataset/priors_aligned                           # Mistral: giao thức aligned
-```
+Prior PMI của từng model được orchestrator tự tính lần đầu khi cần, không phải chạy tay.
 
 ## Chạy
 
