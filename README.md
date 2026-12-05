@@ -19,17 +19,12 @@ echo "<HF token>" > hf_token.txt          # đã gitignore; cần cho Llama-3.1 
 
 Dữ liệu đặt ở `dataset/folds/seed45` và `dataset/priors[_aligned]/<model>/<culture>_cu`. Nếu thiếu prior, orchestrator tự sinh.
 
-## Chạy: chỉ cần orchestrator, Table 1 và Table 15 chạy riêng
+## Chạy
 
 ```bash
-tmux new -s cdpo_t1  "env/bin/python orchestrator.py --table 1"    # Table 1 (KO JA VI HI AR), chạy trước
-tmux new -s cdpo_t15 "env/bin/python orchestrator.py --table 15"   # Table 15 (ZH UR ML MR GU), chạy sau
-env/bin/python orchestrator.py --table 1 --dry                     # xem vòng tiếp theo
-env/bin/python orchestrator.py --report                            # chỉ ghi lại method/result_test.md
-touch orch/STOP                                                    # dừng sau job đang chạy
+python orchestrator.py --table 1     # Table 1
+python orchestrator.py --table 15    # Table 15
 ```
-
-Mỗi table có file cấu hình riêng (`orch/table1.py`, `orch/table15.py`): danh sách setting, thứ tự ưu tiên backbone và ngân sách. Mỗi lần chỉ chạy một job GPU. Orchestrator có thể khởi động lại; trạng thái lưu ở `orch/state.json`.
 
 **Cách orchestrator tự điều phối:**
 - **Chọn theo TEST:** cấu hình tốt nhất của mỗi ô, điều kiện "đã đạt" và hướng tìm kiếm đều dựa trên tập test của fold 0.
